@@ -1,0 +1,20 @@
+{
+  "expo": {
+    "name": "TrailKind",
+    "slug": "trailkind",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "bundleIdentifier": "org.trailkind.walk",
+      "supportsTablet": true
+    },
+    "android": {
+      "package": "org.trailkind.walk"
+    },
+    "web": {
+      "bundler": "metro",
+      "output": "single"
+    }
+  }
+}
