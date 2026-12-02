@@ -12,6 +12,14 @@ export type Observation = {
 };
 export type NewObservation = Pick<Observation, 'edgeId' | 'note' | 'startsAt' | 'endsAt'>;
 export const observationStorageKey = 'trailkind.observations.v1';
+const safeKeyPattern = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,180}$/;
+
+function observationIdFor(idempotencyKey: string): string {
+  if (!safeKeyPattern.test(idempotencyKey)) {
+    throw new Error('The field report reference is invalid.');
+  }
+  return 'obs/' + idempotencyKey;
+}
 
 function validTime(time: unknown): time is number {
   return typeof time === 'number' && Number.isSafeInteger(time) &&
@@ -49,12 +57,17 @@ export class FieldLog {
     return entries;
   }
 
-  async add(region: Region, input: NewObservation): Promise<Observation[]> {
+  async add(region: Region, input: NewObservation, idempotencyKey?: string): Promise<Observation[]> {
     const records = await this.read();
+    if (idempotencyKey !== undefined) {
+      const stableId = observationIdFor(idempotencyKey);
+      if (records.some(row => row.id === stableId)) return records;
+    }
     const base = [region.id, region.revision, input.edgeId, input.startsAt].join('/');
     let serial = 1;
     while (records.some(row => row.id === base + '/' + serial)) serial++;
-    const record = { ...input, note: input.note.trim(), id: base + '/' + serial,
+    const id = idempotencyKey !== undefined ? observationIdFor(idempotencyKey) : base + '/' + serial;
+    const record = { ...input, note: input.note.trim(), id,
       regionId: region.id, revision: region.revision };
     if (!valid(record) || !region.segments.some(edge => edge.id === input.edgeId)) {
       throw new Error('Enter a reason and a valid observation window for a local segment.');

@@ -4,6 +4,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { RegionSource, type Region } from '../pack/catalog';
 import { InstalledRegions, toNetwork } from '../pack/installed';
 import { FieldLog, forRegion, type Observation } from '../field/observations';
+import { DraftStore, toObservationInput, type ReportDraft } from '../field/drafts';
 import { active, profiles } from '../rules/passability';
 import { begin, preview, relocate, resume, type Guidance } from '../journey/session';
 import type { RouteResult } from '../journey/route';
@@ -12,6 +13,7 @@ import { RegionMap } from './RegionMap';
 const source = new RegionSource();
 const installed = new InstalledRegions(AsyncStorage);
 const field = new FieldLog(AsyncStorage);
+const draftStore = new DraftStore(AsyncStorage);
 const minute = 60_000;
 const demoStart = Date.UTC(2025, 5, 16, 10);
 
@@ -87,16 +89,26 @@ export default function App() {
   const [profileId, setProfileId] = useState(profiles[0]!.id);
   const [guidance, setGuidance] = useState<Guidance | null>(null);
   const [at, setAt] = useState(demoStart);
-  const [edgeId, setEdgeId] = useState('');
-  const [note, setNote] = useState('');
-  const [windowMinutes, setWindowMinutes] = useState(30);
+  const [drafts, setDrafts] = useState<ReportDraft[]>([]);
+  const [draftNote, setDraftNote] = useState('');
+  const [draftWindow, setDraftWindow] = useState(30);
   const writeInProgress = useRef(false);
+  const trackedDraftId = useRef<string | undefined>(undefined);
 
   const region = regions.find(item => item.id === regionId);
   const network = region && toNetwork(region);
   const profile = profiles.find(item => item.id === profileId) ?? profiles[0]!;
   const destinations = region?.places.filter(place => place.destination) ?? [];
   const observations = region ? forRegion(records, region) : [];
+  const draft = drafts.find(item => region && item.regionId === region.id && item.revision === region.revision);
+
+  useEffect(() => {
+    if (draft?.id !== trackedDraftId.current) {
+      trackedDraftId.current = draft?.id;
+      setDraftNote(draft?.note ?? '');
+      setDraftWindow(draft?.windowMinutes ?? 30);
+    }
+  }, [draft?.id, draft?.note, draft?.windowMinutes]);
   const activeIds = new Set(observations.filter(row => active(row, at)).map(row => row.edgeId));
   const result = region && network ? (
     guidance ? resume(region, network, guidance, profile, records, at) :
@@ -108,17 +120,16 @@ export default function App() {
     setRegionId(next?.id ?? '');
     setOrigin(places[0]?.id ?? '');
     setDestination(places[1]?.id ?? '');
-    setEdgeId(next?.segments[0]?.id ?? '');
-    setNote('');
     setGuidance(null);
   }
 
   useEffect(() => {
     let live = true;
-    Promise.all([installed.read(), field.read()]).then(([storedRegions, storedRecords]) => {
+    Promise.all([installed.read(), field.read(), draftStore.read()]).then(([storedRegions, storedRecords, storedDrafts]) => {
       if (!live) return;
       setRegions(storedRegions);
       setRecords(storedRecords);
+      setDrafts(storedDrafts);
       selectRegion(storedRegions[0]);
       setStorageReady(true);
     }).catch(error => {
@@ -164,13 +175,87 @@ export default function App() {
     });
   }
 
-  function addObservation() {
-    if (!region) return;
+  function openReport(edgeHint?: string) {
+    if (!region || draft) return;
+    const position = guidance?.position;
+    if (!position || position.kind === 'lost') {
+      setNotice('Confirm your location before reporting an obstacle.');
+      return;
+    }
     void write(async () => {
-      const next = await field.add(region, { edgeId, note, startsAt: at, endsAt: at + windowMinutes * minute });
+      setDrafts(await draftStore.open(region, position, edgeHint));
+      setNotice('Field report started at the seen location.');
+    });
+  }
+
+  function openManualReport(edgeId: string) {
+    if (!region || draft) return;
+    const position = guidance?.position;
+    if (position && position.kind !== 'lost') {
+      openReport(edgeId);
+      return;
+    }
+    // No active walk: the chosen segment midpoint is the seen position.
+    void write(async () => {
+      setDrafts(await draftStore.open(region, { kind: 'segment', edgeId, fraction: 0.5 }));
+      setNotice('Field report started on the selected segment.');
+    });
+  }
+
+  function changeMarker(edgeId: string) {
+    if (!region || !draft) return;
+    const position = guidance?.position;
+    if (!position || position.kind === 'lost') {
+      setNotice('An unconfirmed location cannot be used as a report marker. The marker was not changed.');
+      return;
+    }
+    void write(async () => {
+      setDrafts(await draftStore.reanchor(region, draft.id, position, edgeId));
+      setNotice('Report marker moved to the confirmed segment.');
+    });
+  }
+
+  function editNote(text: string) {
+    setDraftNote(text);
+  }
+
+  function editWindow(windowMinutes: number) {
+    setDraftWindow(windowMinutes);
+  }
+
+  async function flushDraftEdits(): Promise<ReportDraft | undefined> {
+    if (!draft) return undefined;
+    if (draft.note !== draftNote || draft.windowMinutes !== draftWindow) {
+      const next = await draftStore.update(draft.id, { note: draftNote, windowMinutes: draftWindow });
+      setDrafts(next);
+      return next.find(item => item.id === draft.id);
+    }
+    return draft;
+  }
+
+  function saveReport() {
+    if (!region || !draft) return;
+    if (!draftNote.trim()) {
+      setNotice('Enter a closure reason before saving the report.');
+      return;
+    }
+    void write(async () => {
+      const current = await flushDraftEdits();
+      if (!current) return;
+      // The draft id makes a retry after a failed write idempotent: one record only.
+      const next = await field.add(region, toObservationInput(current, at), current.id);
       setRecords(next);
-      setNote('');
+      setDrafts(await draftStore.discard(current.id));
       setNotice('Closure saved on this device.');
+    });
+  }
+
+  function discardReport() {
+    if (!draft) return;
+    void write(async () => {
+      await flushDraftEdits();
+      setDrafts(await draftStore.discard(draft.id));
+      setNotice('Field report discarded.');
     });
   }
 
@@ -185,6 +270,26 @@ export default function App() {
   const positionName = position?.kind === 'place' ? network?.places.get(position.placeId)?.name :
     position?.kind === 'segment' ? network?.segments.get(position.edgeId)?.name +
       ' · ' + Math.round(position.fraction * 100) + '% from mapped start' : 'Unconfirmed location';
+
+  function positionLabel(target: ReportDraft['anchor']): string {
+    if (target.kind === 'place') return network?.places.get(target.placeId)?.name ?? target.placeId;
+    if (target.kind === 'segment') {
+      return (network?.segments.get(target.edgeId)?.name ?? target.edgeId) +
+        ' · ' + Math.round(target.fraction * 100) + '% from mapped start';
+    }
+    return 'Unconfirmed location';
+  }
+
+  function markerLabel(target: ReportDraft['marker']): string {
+    return (network?.segments.get(target.edgeId)?.name ?? target.edgeId) +
+      ' · ' + Math.round(target.fraction * 100) + '% from mapped start';
+  }
+
+  const markerMoved = draft !== undefined && (
+    draft.anchor.kind !== 'segment' ||
+    draft.anchor.edgeId !== draft.marker.edgeId ||
+    draft.anchor.fraction !== draft.marker.fraction
+  );
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -258,6 +363,9 @@ export default function App() {
             </Card>
             {guidance && <Card title="Location samples">
               <Text style={styles.body}>Select a junction or a measured point on a segment. Routing starts from the projected position.</Text>
+              <Action label="Report obstacle at current location" primary
+                disabled={busy || !!draft || position?.kind !== 'segment'}
+                onPress={() => openReport()} />
               <View style={styles.row}>{region.places.map(place =>
                 <Action key={place.id} label={place.name} disabled={busy}
                   onPress={() => setGuidance(relocate(network, guidance, { x: place.x, y: place.y, accuracy: 3 }))} />)}</View>
@@ -275,16 +383,52 @@ export default function App() {
               </View>
             </Card>}
             <Card title="Field closures">
-              <Text style={styles.body}>Choose a local segment and record when it becomes impassable.</Text>
-              <View style={styles.row}>{region.segments.map(edge =>
-                <Action key={edge.id} label={edge.name} selected={edgeId === edge.id} disabled={busy}
-                  onPress={() => setEdgeId(edge.id)} />)}</View>
-              <TextInput accessibilityLabel="Closure reason" placeholder="Closure reason" placeholderTextColor="#596b62"
-                style={styles.input} value={note} onChangeText={setNote} editable={!busy} maxLength={160} />
-              <View style={styles.row}>{[15, 30, 60].map(duration =>
-                <Action key={duration} label={duration + ' min'} selected={windowMinutes === duration} disabled={busy}
-                  onPress={() => setWindowMinutes(duration)} />)}</View>
-              <Action label="Record closure" primary disabled={busy || !note.trim() || !edgeId} onPress={addObservation} />
+              <Text style={styles.body}>
+                Starting a report pins it to the location where you saw the obstacle. Later location samples and route changes never move it.
+              </Text>
+              {!draft && <>
+                {guidance ? <View style={styles.stack}>
+                  <Text style={styles.muted}>Current position · {positionName}</Text>
+                  <Action label="Report obstacle here" primary disabled={busy || position?.kind !== 'segment'}
+                    onPress={() => openReport()} />
+                  {position?.kind === 'lost' &&
+                    <Text style={styles.warning}>Confirm your location before reporting an obstacle.</Text>}
+                  {position?.kind === 'place' &&
+                    <Text style={styles.muted}>At a junction, pick the segment where the obstacle starts:</Text>}
+                  {position?.kind === 'segment' &&
+                    <Text style={styles.muted}>Or pick a different segment if the obstacle starts there:</Text>}
+                  <View style={styles.row}>{region.segments.map(edge =>
+                    <Action key={edge.id} label={edge.name} disabled={busy || position?.kind === 'lost'}
+                      onPress={() => openReport(edge.id)} />)}</View>
+                </View> : <View style={styles.stack}>
+                  <Text style={styles.muted}>No active walk. Choose the segment where you found the obstacle:</Text>
+                  <View style={styles.row}>{region.segments.map(edge =>
+                    <Action key={edge.id} label={edge.name} disabled={busy}
+                      onPress={() => openManualReport(edge.id)} />)}</View>
+                </View>}
+              </>}
+              {draft && <View style={styles.stack}>
+                <Text style={styles.label}>Draft field report</Text>
+                <Text style={styles.muted}>Seen at (fixed) · {positionLabel(draft.anchor)}</Text>
+                <Text style={styles.muted}>Record points to · {markerLabel(draft.marker)}</Text>
+                {markerMoved && <Text style={styles.muted}>The marker was moved explicitly; the original seen location stays on record.</Text>}
+                <Text style={styles.muted}>To change the marker, pick a confirmed segment. An unconfirmed location is refused.</Text>
+                <View style={styles.row}>{region.segments.map(edge =>
+                  <Action key={edge.id} label={edge.name} selected={draft.marker.edgeId === edge.id} disabled={busy}
+                    onPress={() => changeMarker(edge.id)} />)}</View>
+                {position?.kind === 'lost' &&
+                  <Text style={styles.warning}>Location unconfirmed: marker changes are blocked until a valid fix arrives.</Text>}
+                <TextInput accessibilityLabel="Closure reason" placeholder="Closure reason" placeholderTextColor="#596b62"
+                  style={styles.input} value={draftNote} editable={!busy} maxLength={160}
+                  onChangeText={editNote} />
+                <View style={styles.row}>{[15, 30, 60].map(duration =>
+                  <Action key={duration} label={duration + ' min'} selected={draftWindow === duration} disabled={busy}
+                    onPress={() => editWindow(duration)} />)}</View>
+                <View style={styles.row}>
+                  <Action label="Save closure" primary disabled={busy || !draftNote.trim()} onPress={saveReport} />
+                  <Action label="Discard report" disabled={busy} onPress={discardReport} />
+                </View>
+              </View>}
               {observations.map(row => (
                 <View key={row.id} style={styles.leg}>
                   <Text style={styles.label}>{network.segments.get(row.edgeId)?.name ?? row.edgeId} · {row.note}</Text>

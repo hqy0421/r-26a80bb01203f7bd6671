@@ -31,3 +31,11 @@ The source is embedded for repeatable download and connection-loss demonstration
 - Field closures have half-open windows, begin inclusive and end exclusive. The baseline evaluates the whole route at the current clock reading and recomputes on location, profile and observation changes.
 - A fix can locate a junction, a fraction inside a segment, or an unconfirmed position. Interior starts can only use legally traversable remaining portions, including direction restrictions. Full closures at the current segment suspend directions until there is a valid position or the closure ends.
 - Saved areas are self-contained. Observations are attached to a particular area revision and segment ID. Field records survive region removal.
+
+## Field report drafts
+
+- Starting a report snapshots the confirmed position where the obstacle was seen as the draft anchor. A report cannot be started from an unconfirmed (`lost`) fix. At a junction the segment is chosen explicitly, because a place does not identify one segment.
+- The anchor is immutable. Location samples, rerouting and clock changes after the report is opened never rewrite the draft. Drafts are stored separately from active guidance and survive an app restart.
+- The segment marker only changes through an explicit marker choice (`reanchor`), and only when the current fix is confirmed. An unconfirmed fix is rejected and leaves the existing marker untouched; it can never become a marker or an anchor.
+- A failed save preserves the draft and its original anchor. Each record takes a stable id derived from the draft id, so retrying after a write failure is idempotent: a successful retry produces exactly one field record, and the draft is discarded only after that record is persisted.
+
